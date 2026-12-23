@@ -277,6 +277,42 @@ public class NotesBatchTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task RestoreUsesTheSameVerifiedDiscussionAsFinalValidation(bool compact)
+    {
+        var lines = Enumerable.Range(1, 12).Select(i => new TranscriptLine
+        {
+            Id = i.ToString(), T = i * 30, Src = i == 12 ? new string('x', 30000) : "Plan",
+        }).ToList();
+        var template = NoteTemplates.BuiltIn[0];
+        const string leaf = """
+            {"summary":"Planning","topics":[{"id":"L10","title":"Launch","summary":"Schedule",
+            "points":[],"evidence":["L10"]}]}
+            """;
+        const string empty = """{"summary":"Meeting summary","topics":[]}""";
+        var saved = NotesPrompt.Parse(leaf.Replace("[\"L10\"]", "[\"L10\",\"L11\"]"),
+            lines.Select(l => l.T).ToArray(), 0, template)!;
+        saved.Covered = lines.Count;
+        saved.Topics[0].Sections = [new() { Key = "old", Items = [new() { Text = "Obsolete" }] }];
+        var attempts = 0;
+        var result = await NotesBatch.Generate(lines, "English", null, template, DateTime.UtcNow,
+            p => Task.FromResult(p.Contains("[L10 ") ? leaf : empty),
+            finalChat: p =>
+            {
+                attempts++;
+                if (compact && attempts == 1) throw new AiException(AiFailure.Parse) { OutputTruncated = true };
+                return Task.FromResult(empty);
+            }, previous: saved);
+        Assert.Equal(compact ? 2 : 3, attempts);
+        var topic = Assert.Single(result.Topics);
+        Assert.Equal([10, 11], topic.EvidenceLines);
+        Assert.Null(topic.Sections);
+        Assert.Single(saved.Topics[0].Sections!);
+        Assert.NotSame(saved.Topics[0].EvidenceLines, topic.EvidenceLines);
+    }
+
     [Fact]
     public async Task FinalMergeUsesPreviouslyVerifiedDiscussionEvenWhenAMapPartMissesIt()
     {
@@ -745,6 +781,68 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         Assert.Same(old, store.Get(session.Id)!.Notes);
         Assert.Equal(3, prompts.Count(p => p.Contains("Ordered partial notes (JSON)")));
         Assert.Equal(2, prompts.Count(p => p.StartsWith("Merge only meeting-level fields")));
+    }
+
+    [Theory]
+    [InlineData("unchanged", true)]
+    [InlineData("append", true)]
+    [InlineData("split", false)]
+    [InlineData("edit", false)]
+    [InlineData("reorder", false)]
+    [InlineData("legacy", false)]
+    public async Task HistoricalEvidenceRequiresTheSameTranscriptPrefix(string change, bool keep)
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions"));
+        var session = store.Begin();
+        session.Lines = [new() { Id = "one", Src = "Proposal" }, new() { Id = "two", T = 30, Src = "Review" }];
+        var engine = new NotesEngine(client, store) { Language = () => "English" };
+        engine.Show(session.Id);
+        const string initial = """
+            {"summary":"Planning","topics":[{"id":"L1","title":"Launch","summary":"Schedule",
+            "points":[],"evidence":["L1","L2"]}]}
+            """;
+        reply = _ => initial;
+        await engine.Update(session.Id, true);
+        Assert.NotNull(engine.Notes.TranscriptFingerprint);
+        var old = JsonSerializer.Deserialize<MeetingNotes>(JsonSerializer.Serialize(engine.Notes, Json.Options), Json.Options)!;
+        session.Notes = old;
+        engine.Show(session.Id);
+        switch (change)
+        {
+            case "append": session.Lines.Add(new() { Id = "three", Src = "Follow-up" }); break;
+            case "split": session.Lines.Insert(1, new() { Id = "inserted", Src = "Separate speaker" }); break;
+            case "edit": session.Lines[1].Src = "Cancelled"; break;
+            case "reorder": session.Lines.Reverse(); break;
+            case "legacy": old.TranscriptFingerprint = null; break;
+        }
+        prompts.Clear();
+        reply = p => p.Contains("Earlier verified discussion") ? initial : """{"summary":"New summary","topics":[]}""";
+        await engine.Update(session.Id, true);
+        Assert.Equal(NotesEngine.State.Idle, engine.Status);
+        Assert.Equal(keep ? 2 : 1, prompts.Count);
+        Assert.Equal(keep, engine.Notes.Topics.Count > 0);
+        Assert.Equal([1, 2], Assert.Single(old.Topics).EvidenceLines);
+    }
+
+    [Fact]
+    public async Task EditedTranscriptCannotBeOverwrittenByAnInFlightReply()
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions"));
+        var session = store.Begin();
+        session.Lines = [new() { Id = "one", Src = "Proposal" }];
+        var saved = new MeetingNotes { Summary = "Previous summary" };
+        session.Notes = saved;
+        var engine = new NotesEngine(client, store) { Language = () => "English" };
+        engine.Show(session.Id);
+        reply = _ =>
+        {
+            store.Mutate(session.Id, s => s.Lines[0].Src = "Corrected");
+            return """{"summary":"Stale result","topics":[]}""";
+        };
+        await engine.Update(session.Id, true);
+        Assert.Equal(NotesEngine.State.Failed, engine.Status);
+        Assert.Same(saved, session.Notes);
+        Assert.Same(saved, engine.Notes);
     }
 
     [Fact]
