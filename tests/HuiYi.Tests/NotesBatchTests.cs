@@ -717,6 +717,36 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         Assert.Equal([1], task.EvidenceLines);
     }
 
+    [Theory]
+    [InlineData("length")]
+    [InlineData("missing-action")]
+    [InlineData("missing-summary")]
+    public async Task FailedCompactMergePreservesStoredNotes(string failure)
+    {
+        var store = new SessionStore(Path.Combine(folder, "sessions"));
+        var session = store.Begin();
+        session.Lines = [new() { Id = "a", Src = new string('x', 30000) }];
+        var old = new MeetingNotes { Summary = "Original summary" };
+        session.Notes = old;
+        var engine = new NotesEngine(client, store) { Language = () => "English" };
+        engine.Show(session.Id);
+        const string part = """
+            {"summary":"Review","topics":[{"id":"L1","title":"Plan","summary":"Plan","points":[],"evidence":["L1"]}],
+             "todos":[{"text":"Send report","evidence":["L1"]}]}
+            """;
+        reply = p => !p.Contains("Ordered partial notes (JSON)") ? part
+            : !p.StartsWith("Merge only meeting-level fields") || failure == "length" ? "truncated"
+            : failure == "missing-action" ? """{"summary":"Merged","topics":[]}"""
+            : """{"topics":[],"todos":[{"text":"Send report","evidence":["L1"]}]}""";
+        finishReason = text => text == "truncated" ? "length" : "stop";
+        await engine.Update(session.Id, true);
+        Assert.Equal(NotesEngine.State.Failed, engine.Status);
+        Assert.Same(old, engine.Notes);
+        Assert.Same(old, store.Get(session.Id)!.Notes);
+        Assert.Equal(3, prompts.Count(p => p.Contains("Ordered partial notes (JSON)")));
+        Assert.Equal(2, prompts.Count(p => p.StartsWith("Merge only meeting-level fields")));
+    }
+
     [Fact]
     public async Task NoteRequestsUseOnlyTheMeetingProjectsTerms()
     {
