@@ -29,25 +29,17 @@ internal static class NotesBatch
     // Keep the verified child notes as input so summaries can still use the discussion.
     private static string CompactMergePrompt(string content, NoteTemplate template, string language, DateTime start)
     {
-        var columns = template.Configurable ? template.MeetingSections() : template.Sections;
         var fields = new List<string> { "\"title\": \"short meeting title\"", "\"topics\": []" };
         if (!template.Configurable || template.Summary)
             fields.Add("\"summary\": \"two or three short sentences about the whole meeting\"");
-        var items = columns.Select(s => System.Text.Json.JsonSerializer.Serialize(s.Key)
-            + ": [{\"text\": \"original item\", \"evidence\": [\"L7\"]"
-            + (s.Owner ? ", \"owner\": null" : "") + (s.Due ? ", \"due\": null" : "")
-            + (template.Configurable && s.Style == "todo" ? ", \"accepted\": true" : "") + "}]");
-        if (!template.Configurable) fields.AddRange(items);
-        else if (columns.Count > 0) fields.Add("\"sections\": {" + string.Join(", ", items) + "}");
+        if (template.Configurable && template.MeetingSections().Count > 0) fields.Add("\"sections\": {}");
         if (template.Terms)
             fields.Add("\"terms\": [{\"name\": \"term\", \"note\": \"brief meaning\", \"heard\": []}]");
 
         var p = new StringBuilder();
         p.AppendLine($"Merge only meeting-level fields in {language}. Meeting start: {NotesPrompt.When(start.ToLocalTime())}.");
-        p.AppendLine("The client restores the verified timeline and its columns. Return topics as [] without copying any discussion.");
-        p.AppendLine("Keep all meeting-wide items in their original columns with exact text, owner, due date and original L evidence ids. Use [] for empty lists. Never invent facts or tasks.");
+        p.AppendLine("The client restores the timeline, decisions, tasks and all columns from verified inputs. Return topics as [] and omit all items.");
         if (template.Focus.Length > 0) p.AppendLine($"Focus: {template.Focus}");
-        foreach (var s in columns) p.AppendLine($"- {s.Key} ({s.Title}): {s.Instruction}");
         p.AppendLine("Return one JSON object with this shape, without markdown:");
         p.AppendLine("{" + string.Join(", ", fields) + "}");
         p.AppendLine("Ordered partial notes (JSON), earliest first:");

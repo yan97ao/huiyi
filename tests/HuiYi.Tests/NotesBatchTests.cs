@@ -837,7 +837,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         var rules = prompts[1].Split("Ordered partial notes (JSON)")[0];
         Assert.StartsWith("Merge only meeting-level fields", rules);
         Assert.Contains("\"topics\": []", rules);
-        Assert.Contains("\"todos\"", rules);
+        Assert.DoesNotContain("\"todos\"", rules);
         Assert.DoesNotContain("\"points\"", rules);
         Assert.DoesNotContain("\"risks\"", rules);
         Assert.DoesNotContain("\"terms\"", rules);
