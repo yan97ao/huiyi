@@ -16,7 +16,7 @@ internal static class NotesBatch
     /// Tries per request. DeepSeek (deepseek-flash) now and then writes a long reply with a bracket
     /// out of place: one part in about fifteen in tests, right again when asked anew (issue #4).
     private const int Attempts = 3;
-    private const string Output = "\nKeep the entire JSON under 4500 characters, including all keys. Use short phrases and fewer items as needed, retaining every template section and original evidence ids.\n";
+    private const string Output = "\nKeep the entire JSON under 4500 characters, including all keys. Every decision, task and other section item must be an object with text and a nonempty evidence array of individual L ids from this part. Never output plain strings for items. Use short phrases and fewer items as needed, retaining every template section and original evidence ids.\n";
     private const string Merge = "\nOrdered partial notes (JSON), earliest first. Merge these into full meeting notes. Preserve original L evidence ids and seconds from the original meeting start, never rebase times. ";
     private const string MergeOutput = "\nKeep the JSON under 4500 characters if possible by shortening summaries. Keep every validated item and its evidence even if the JSON must be longer.\n";
 
@@ -253,6 +253,14 @@ internal static class NotesBatch
                             : NotesPrompt.DiscussionRetry + (issue.RetryHint ?? "") + (topics == null ? earlier : "");
                     }
                     else if (parsed == null || digestOnly && string.IsNullOrWhiteSpace(parsed.Summary)) reason = "not notes JSON";
+                    else if (!root && input.TranscriptPart is { } part && template.Topics
+                        && parsed.AllParts().SelectMany(c => c.Items).Any(i => i.EvidenceLines is not { Count: > 0 }
+                            || !i.EvidenceLines.All(part.Contains)))
+                    {
+                        // A compact parent copies these rows. Repair them while we still have the transcript.
+                        reason = "part_item_evidence_invalid";
+                        retryHint = $"\nReturn each section item as an object, never a string. Cite only individual line ids from L{part.Min()} through L{part.Max()} in its evidence array. Omit unsupported claims.\n";
+                    }
                     else if (!NotesPrompt.Written(parsed, language)) reason = "not in " + language;
                     else if (root && topics == null && NotesPrompt.CheckDiscussion(earlierDiscussion, parsed, previous?.Covered) is { } earlierIssue)
                     {

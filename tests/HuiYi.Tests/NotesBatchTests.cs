@@ -7,6 +7,56 @@ namespace HuiYi.Tests;
 
 public class NotesBatchTests
 {
+    [Theory]
+    [InlineData("flat")]
+    [InlineData("missing")]
+    [InlineData("outside")]
+    [InlineData("exhaust")]
+    public async Task RepairSourceItemsBeforeMergingOrCaching(string mode)
+    {
+        var lines = new TranscriptLine[]
+        {
+            new() { Id = "one", Src = "Plan" }, new() { Id = "two", Src = new string('x', 30000) },
+            new() { Id = "three", Src = "Review" },
+        };
+        int attempts = 0, merges = 0;
+        const string valid = """{"summary":"Meeting summary","topics":[],"todos":[{"text":"Report","evidence":["L1"]}]}""";
+        var cache = new System.Collections.Concurrent.ConcurrentDictionary<string, NotesBatch.CachedReply>();
+        var run = NotesBatch.Generate(lines, "English", null, NoteTemplates.BuiltIn[0], DateTime.UtcNow, p =>
+        {
+            if (p.Contains("Ordered partial notes (JSON)"))
+            {
+                merges++;
+                return Task.FromResult(valid);
+            }
+            if (!p.Contains("[L1 ")) return Task.FromResult("""{"summary":"Other","topics":[]}""");
+            if (++attempts > 1)
+            {
+                Assert.Contains("never a string", p);
+                if (mode != "exhaust") return Task.FromResult(valid);
+            }
+            return Task.FromResult(mode switch
+            {
+                "outside" => valid.Replace("L1", "L3"),
+                "missing" => valid.Replace("[\"L1\"]", "[]"),
+                _ => """{"summary":"Planning","topics":[],"todos":["Report"]}""",
+            });
+        }, cache: cache);
+        if (mode == "exhaust")
+        {
+            await Assert.ThrowsAsync<AiException>(() => run);
+            Assert.Equal(3, attempts);
+            Assert.Equal(0, merges);
+            Assert.DoesNotContain(cache.Values, r => r.Notes.Todos.Count != 0);
+        }
+        else
+        {
+            Assert.Equal([1], Assert.Single((await run).Todos).EvidenceLines);
+            Assert.Equal(2, attempts);
+            Assert.Equal(1, merges);
+        }
+    }
+
     [Fact]
     public async Task LongSingleLineIsCompleteAndRequestsAreBounded()
     {
@@ -70,8 +120,9 @@ public class NotesBatchTests
                     // A continuation-only chunk can have no marker of its own.
                     await Task.Delay(ids.FirstOrDefault() % 2 == 0 ? 20 : 1);
                 }
+                var evidence = prompt.Contains("Ordered partial notes (JSON)") ? "L18" : Regex.Match(prompt, @"\[(L\d+) ").Groups[1].Value;
                 return "{\"summary\":\"Meeting order-" + string.Join(",", ids) +
-                    "\",\"topics\":[],\"todos\":[{\"text\":\"Deliver report\",\"owner\":\"Alice\",\"due\":\"11月6日\",\"evidence\":[\"L18\"]}]}";
+                    "\",\"topics\":[],\"todos\":[{\"text\":\"Deliver report\",\"owner\":\"Alice\",\"due\":\"11月6日\",\"evidence\":[\"" + evidence + "\"]}]}";
             });
         Assert.True(merges >= 3);
         Assert.Equal("Meeting order-" + string.Join(",", Enumerable.Range(0, 18)), result.Summary);
@@ -880,7 +931,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
         session.Lines = [new() { Id = "a", Src = new string('中', 80000) }];
         var engine = new NotesEngine(client, store) { Language = () => "English" };
         responseDelay = 600;
-        reply = _ => Good;
+        reply = _ => Good.Replace("L2", "L1");
         await engine.Update(session.Id, true);
         Assert.Equal(NotesEngine.State.Idle, engine.Status);
         Assert.Equal(2, peak);
@@ -961,7 +1012,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
                 """;
             reply = p => p.Contains("Ordered partial notes (JSON)") ? withoutActions : withActions;
         }
-        else reply = p => p.Contains("Ordered partial notes (JSON)") ? "invalid" : Good;
+        else reply = p => p.Contains("Ordered partial notes (JSON)") ? "invalid" : Good.Replace("L2", "L1");
         await engine.Update(session.Id, true);
         Assert.Equal(NotesEngine.State.Failed, engine.Status);
         Assert.Same(old, engine.Notes);
