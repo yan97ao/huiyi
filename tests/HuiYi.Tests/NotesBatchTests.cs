@@ -57,6 +57,54 @@ public class NotesBatchTests
         }
     }
 
+    [Theory]
+    [InlineData(false)]
+    [InlineData(true)]
+    public async Task CompactRestoresMeetingColumnsWithoutTrustingRewrittenActions(bool custom)
+    {
+        var template = NoteTemplates.BuiltIn[0].Clone();
+        template.Terms = false;
+        if (custom) template = template.CopyAsMine("Review");
+        var lines = Enumerable.Range(1, 12).Select(i => new TranscriptLine
+        {
+            Id = i.ToString(), T = i * 30, Src = i == 10 ? new string('x', 30000) : "Plan",
+        }).ToList();
+        var result = await NotesBatch.Generate(lines, "English", null, template, DateTime.UtcNow, p =>
+        {
+            bool first = p.Contains("[L1 ");
+            var id = first ? "L1" : "L12";
+            var topics = Enumerable.Range(first ? 1 : 11, first ? 9 : 2).Select(i => new
+            {
+                id = $"L{i}", title = $"Review {i}", summary = "Discussion", evidence = new[] { $"L{i}" },
+                points = Array.Empty<object>(),
+            });
+            var row = new JsonObject { ["summary"] = "Review", ["topics"] = JsonSerializer.SerializeToNode(topics) };
+            var fields = custom ? new JsonObject() : row;
+            if (custom) row["sections"] = fields;
+            fields["todos"] = JsonSerializer.SerializeToNode(new[]
+            {
+                new { text = "Ship", owner = "Sam", due = "Friday", evidence = new[] { id }, accepted = true },
+                new { text = "Ship", owner = first ? "Lee" : "Pat", due = "Friday", evidence = new[] { id }, accepted = true },
+                new { text = "Ship", owner = "Sam", due = first ? "Monday" : "Tuesday", evidence = new[] { id }, accepted = true },
+            });
+            fields["conclusions"] = JsonSerializer.SerializeToNode(new[] { new { text = "Ship", evidence = new[] { id } } });
+            return Task.FromResult(row.ToJsonString());
+        }, finalChat: p =>
+        {
+            Assert.StartsWith("Merge only meeting-level fields", p);
+            return Task.FromResult(custom
+                ? """{"summary":"Merged","topics":[],"sections":{"todos":[{"text":"Wrong","accepted":true,"evidence":["L1"]}]}}"""
+                : """{"summary":"Merged","topics":[],"todos":[{"text":"Wrong","evidence":["L1"]}]}""");
+        });
+        Assert.Equal(5, result.Todos.Count);
+        Assert.All(result.Todos, t => Assert.Equal("Ship", t.Text));
+        var shared = Assert.Single(result.Todos.Where(t => t.Owner == "Sam" && t.Due == "Friday"));
+        Assert.Equal([1, 12], shared.EvidenceLines);
+        Assert.Equal(2, shared.Support);
+        Assert.Equal(30d, shared.T);
+        Assert.Equal([1, 12], Assert.Single(result.Conclusions).EvidenceLines);
+    }
+
     [Fact]
     public async Task LongSingleLineIsCompleteAndRequestsAreBounded()
     {
@@ -808,7 +856,7 @@ public sealed class NotesBatchIntegrationTests : IDisposable
     [InlineData("length")]
     [InlineData("missing-action")]
     [InlineData("missing-summary")]
-    public async Task FailedCompactMergePreservesStoredNotes(string failure)
+    public async Task CompactMergeRestoresMissingItemsButRejectsUnusableReplies(string failure)
     {
         var store = new SessionStore(Path.Combine(folder, "sessions"));
         var session = store.Begin();
@@ -827,6 +875,14 @@ public sealed class NotesBatchIntegrationTests : IDisposable
             : """{"topics":[],"todos":[{"text":"Send report","evidence":["L1"]}]}""";
         finishReason = text => text == "truncated" ? "length" : "stop";
         await engine.Update(session.Id, true);
+        if (failure == "missing-action")
+        {
+            Assert.Equal(NotesEngine.State.Idle, engine.Status);
+            Assert.Equal("Send report", Assert.Single(engine.Notes.Todos).Text);
+            Assert.Equal([1], Assert.Single(store.Get(session.Id)!.Notes!.Todos).EvidenceLines);
+            Assert.Single(prompts.Where(p => p.StartsWith("Merge only meeting-level fields")));
+            return;
+        }
         Assert.Equal(NotesEngine.State.Failed, engine.Status);
         Assert.Same(old, engine.Notes);
         Assert.Same(old, store.Get(session.Id)!.Notes);

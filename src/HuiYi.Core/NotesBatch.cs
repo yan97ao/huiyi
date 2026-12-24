@@ -239,6 +239,7 @@ internal static class NotesBatch
                             // Retain meeting-level output and restore exactly the discussion
                             // sources the validator requires. All provenance checks still apply.
                             var cause = compact ? "compact" : mergeIssue!.Code;
+                            if (compact) RestoreMeetingSections(parsed, input.Parts!, template, times);
                             NotesPrompt.RestoreTimeline(parsed, topics, template, times);
                             mergeIssue = CheckTopicDiscussion(topics, parsed);
                             Log.Debug($"notes: {stage} restored source timeline (topics={parsed.Topics.Count}, discussion_ok={mergeIssue == null}, cause={cause}, "
@@ -352,6 +353,38 @@ internal static class NotesBatch
             level = next;
         }
         return level[0].Notes;
+    }
+
+    // A compact reply supplies prose only. Assemble columns before RestoreTimeline
+    // rebuilds compatibility lists and deduplicates accepted tasks across scopes.
+    private static void RestoreMeetingSections(MeetingNotes result, MeetingNotes[] parts,
+        NoteTemplate template, IReadOnlyList<double> times)
+    {
+        var sources = parts.SelectMany(p => p.Parts()).ToLookup(s => s.Key);
+        var columns = template.Configurable ? template.MeetingSections() : template.Sections;
+        result.Sections = [];
+        foreach (var column in columns)
+        {
+            var items = new List<NoteItem>();
+            foreach (var group in sources[column.Key].SelectMany(s => s.Items).GroupBy(NotesPrompt.ItemIdentity))
+            {
+                // NormalizeTopics may mutate the output. Never share items with a cached child.
+                var first = group.First();
+                var ids = group.SelectMany(i => i.EvidenceLines ?? []).Distinct().Order().ToList();
+                items.Add(new NoteItem
+                {
+                    Text = first.Text, Owner = first.Owner, Due = first.Due,
+                    EvidenceLines = ids.Count == 0 ? null : ids, Support = ids.Count,
+                    T = ids.Count == 0 ? first.T : times[ids[0] - 1],
+                });
+            }
+            if (template.Configurable && items.Count == 0) continue;
+            result.Sections.Add(new NoteSection
+            {
+                Key = column.Key, Title = column.Title, Style = column.Style, Items = items,
+                Owner = template.Configurable ? column.Owner : null, Due = template.Configurable ? column.Due : null,
+            });
+        }
     }
 
     private static IEnumerable<Entry> Entries(MeetingNotes notes)
